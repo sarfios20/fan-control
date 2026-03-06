@@ -2,34 +2,34 @@
 
 ## Phase 1 - Foundation
 
-- [ ] Initialize Cargo project structure
-- [ ] Define CLI interface with `clap` (list, run, daemon subcommands)
-- [ ] Parse TOML configuration file with `serde` and `toml`
-- [ ] Read temperature sensors from sysfs/hwmon
-- [ ] Read current fan speeds and PWM values from sysfs
+- [x] Initialize Cargo project structure
+- [x] Define CLI interface with `clap` (list, run, daemon subcommands)
+- [x] Parse TOML configuration file with `serde` and `toml`
+- [x] Read temperature sensors from sysfs/hwmon
+- [x] Read current fan speeds and PWM values from sysfs
 
 ## Phase 2 - Core Logic
 
-- [ ] Implement temperature-speed curve interpolation
-- [ ] Write PWM values to fan control files
-- [ ] Enable/disable PWM manual control mode
-- [ ] Implement `fan-control list` to display detected sensors and fans
-- [ ] Implement `fan-control run` main loop with configurable interval
+- [x] Implement temperature-speed curve interpolation
+- [x] Write PWM values to fan control files
+- [x] Enable/disable PWM manual control mode
+- [x] Implement `fan-control list` to display detected sensors and fans
+- [x] Implement `fan-control run` main loop with configurable interval
 
 ## Phase 3 - Daemon Mode
 
-- [ ] Implement `fan-control daemon` with background process management
-- [ ] Add signal handling (SIGHUP to reload config, SIGTERM for graceful shutdown)
-- [ ] Restore automatic fan control on exit
-- [ ] Add PID file management
-- [ ] Integrate logging with `tracing` or `env_logger`
+- [x] Implement `fan-control daemon` with background process management
+- [x] Add signal handling (SIGHUP to reload config, SIGTERM for graceful shutdown)
+- [x] Restore automatic fan control on exit
+- [x] Add PID file management
+- [x] Integrate logging with `env_logger`
 
 ## Phase 4 - Safety and Robustness
 
-- [ ] Set failsafe: maximum fan speed if sensor read fails
-- [ ] Validate configuration on startup (paths exist, permissions, curve values)
-- [ ] Add hysteresis to prevent rapid fan speed oscillation
-- [ ] Handle sensor disconnection gracefully
+- [x] Set failsafe: maximum fan speed if sensor read fails
+- [x] Validate configuration on startup (paths exist, permissions, curve values)
+- [x] Add hysteresis to prevent rapid fan speed oscillation
+- [x] Handle sensor disconnection gracefully
 
 ## Phase 5 - TUI (Terminal UI)
 
@@ -42,8 +42,8 @@
 
 ## Phase 6 - Polish
 
-- [ ] Add systemd service unit file
-- [ ] Add example configurations for common setups
+- [x] Add systemd service unit file
+- [x] Add example configurations for common setups
 - [ ] Write man page
 - [ ] Publish to crates.io
 - [ ] AUR package
