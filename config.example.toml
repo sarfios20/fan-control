@@ -1,0 +1,41 @@
+[general]
+interval_secs = 3
+log_level = "info"
+hysteresis_c = 2.0
+
+# CPU cooler fan (CPU_FAN header)
+[[fan]]
+name = "cpu-fan"
+pwm_path = "/sys/class/hwmon/hwmon3/pwm1"
+sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+[fan.curve]
+30 = 20
+40 = 30
+50 = 45
+60 = 65
+70 = 85
+80 = 100
+
+# GPU radiator fan (SYS_FAN1 header)
+[[fan]]
+name = "gpu-rad"
+pwm_path = "/sys/class/hwmon/hwmon3/pwm2"
+sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+[fan.curve]
+30 = 25
+45 = 40
+55 = 60
+65 = 80
+75 = 100
+
+# Chassis fans 3x via hub (SYS_FAN2 header)
+[[fan]]
+name = "chassis"
+pwm_path = "/sys/class/hwmon/hwmon3/pwm3"
+sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+[fan.curve]
+30 = 20
+40 = 30
+50 = 45
+60 = 65
+70 = 100

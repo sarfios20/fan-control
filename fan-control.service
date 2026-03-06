@@ -1,0 +1,12 @@
+[Unit]
+Description=Fan control daemon
+After=lm_sensors.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fan-control run -c /etc/fan-control/config.toml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
