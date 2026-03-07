@@ -34,7 +34,8 @@ pub struct CurvePoint {
 pub struct FanConfig {
     pub name: String,
     pub pwm_path: String,
-    pub sensor_path: String,
+    pub sensor_path: Option<String>,
+    pub sensor_command: Option<String>,
     #[serde(deserialize_with = "deserialize_curve")]
     pub curve: Vec<CurvePoint>,
 }
@@ -84,12 +85,36 @@ impl Config {
             let pwm = Path::new(&fan.pwm_path);
             anyhow::ensure!(pwm.exists(), "pwm_path does not exist: {}", fan.pwm_path);
 
-            let sensor = Path::new(&fan.sensor_path);
-            anyhow::ensure!(
-                sensor.exists(),
-                "sensor_path does not exist: {}",
-                fan.sensor_path
-            );
+            match (&fan.sensor_path, &fan.sensor_command) {
+                (Some(p), None) => {
+                    let sensor = Path::new(p);
+                    anyhow::ensure!(
+                        sensor.exists(),
+                        "fan '{}': sensor_path does not exist: {}",
+                        fan.name,
+                        p
+                    );
+                }
+                (None, Some(cmd)) => {
+                    anyhow::ensure!(
+                        !cmd.is_empty(),
+                        "fan '{}': sensor_command must not be empty",
+                        fan.name
+                    );
+                }
+                (Some(_), Some(_)) => {
+                    anyhow::bail!(
+                        "fan '{}': specify either sensor_path or sensor_command, not both",
+                        fan.name
+                    );
+                }
+                (None, None) => {
+                    anyhow::bail!(
+                        "fan '{}': must specify sensor_path or sensor_command",
+                        fan.name
+                    );
+                }
+            }
 
             anyhow::ensure!(
                 fan.curve.len() >= 2,

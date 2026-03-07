@@ -17,10 +17,11 @@ sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
 80 = 100
 
 # GPU radiator fan (SYS_FAN1 header)
+# Uses nvidia-smi to read GPU temperature (sensor_command instead of sensor_path)
 [[fan]]
 name = "gpu-rad"
 pwm_path = "/sys/class/hwmon/hwmon3/pwm2"
-sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+sensor_command = "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader"
 [fan.curve]
 30 = 25
 45 = 40
@@ -29,10 +30,11 @@ sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
 75 = 100
 
 # Chassis fans 3x via hub (SYS_FAN2 header)
+# Also driven by GPU temperature
 [[fan]]
 name = "chassis"
 pwm_path = "/sys/class/hwmon/hwmon3/pwm3"
-sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+sensor_command = "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader"
 [fan.curve]
 30 = 20
 40 = 30

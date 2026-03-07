@@ -54,10 +54,17 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         let hysteresis = current_cfg.general.hysteresis_c;
 
         for fc in &current_cfg.fans {
-            let sensor_path = Path::new(&fc.sensor_path);
             let pwm_path = Path::new(&fc.pwm_path);
 
-            match sensor::read_temperature(sensor_path) {
+            let temp_result = if let Some(ref path) = fc.sensor_path {
+                sensor::read_temperature(Path::new(path))
+            } else if let Some(ref cmd) = fc.sensor_command {
+                sensor::read_temperature_command(cmd)
+            } else {
+                unreachable!("config validation ensures sensor_path or sensor_command is set")
+            };
+
+            match temp_result {
                 Ok(temp_c) => {
                     // Hysteresis: only update if temp changed enough
                     if let Some(&last_temp) = last_applied_temp.get(&fc.name)

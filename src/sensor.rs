@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 /// Read a temperature value from a sysfs hwmon sensor file.
 /// The sysfs value is in millidegrees Celsius; this returns degrees Celsius.
@@ -12,6 +13,30 @@ pub fn read_temperature(path: &Path) -> Result<f64> {
         .parse()
         .with_context(|| format!("failed to parse sensor value: {:?}", raw.trim()))?;
     Ok(millidegrees / 1000.0)
+}
+
+/// Read a temperature value by running an external command.
+/// The command is executed via `sh -c` and must output a numeric value in degrees Celsius.
+pub fn read_temperature_command(command: &str) -> Result<f64> {
+    let output = Command::new("sh")
+        .args(["-c", command])
+        .output()
+        .with_context(|| format!("failed to execute sensor command: {command}"))?;
+
+    anyhow::ensure!(
+        output.status.success(),
+        "sensor command failed (exit {}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let temp: f64 = stdout
+        .trim()
+        .parse()
+        .with_context(|| format!("failed to parse sensor command output: {:?}", stdout.trim()))?;
+
+    Ok(temp)
 }
 
 /// Discover all hwmon devices and their temperature inputs.
