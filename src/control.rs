@@ -52,6 +52,8 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         }
 
         let hysteresis = current_cfg.general.hysteresis_c;
+        // Cache command results to avoid running the same command multiple times per tick
+        let mut cmd_cache: HashMap<String, Result<f64>> = HashMap::new();
 
         for fc in &current_cfg.fans {
             let pwm_path = Path::new(&fc.pwm_path);
@@ -59,7 +61,22 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
             let temp_result = if let Some(ref path) = fc.sensor_path {
                 sensor::read_temperature(Path::new(path))
             } else if let Some(ref cmd) = fc.sensor_command {
-                sensor::read_temperature_command(cmd)
+                if let Some(cached) = cmd_cache.get(cmd) {
+                    match cached {
+                        Ok(t) => Ok(*t),
+                        Err(e) => Err(anyhow::anyhow!("{e}")),
+                    }
+                } else {
+                    let result = sensor::read_temperature_command(cmd);
+                    cmd_cache.insert(
+                        cmd.clone(),
+                        result
+                            .as_ref()
+                            .map(|t| *t)
+                            .map_err(|e| anyhow::anyhow!("{e}")),
+                    );
+                    result
+                }
             } else {
                 unreachable!("config validation ensures sensor_path or sensor_command is set")
             };
