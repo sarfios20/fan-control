@@ -36,8 +36,27 @@ pub struct FanConfig {
     pub pwm_path: String,
     pub sensor_path: Option<String>,
     pub sensor_command: Option<String>,
+    #[serde(rename = "sensor")]
+    pub sensors: Option<Vec<SensorSource>>,
+    #[serde(default)]
+    pub aggregation: Aggregation,
     #[serde(deserialize_with = "deserialize_curve")]
     pub curve: Vec<CurvePoint>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SensorSource {
+    pub path: Option<String>,
+    pub command: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Aggregation {
+    #[default]
+    Max,
+    Min,
+    Avg,
 }
 
 fn deserialize_curve<'de, D>(deserializer: D) -> std::result::Result<Vec<CurvePoint>, D::Error>
@@ -85,34 +104,74 @@ impl Config {
             let pwm = Path::new(&fan.pwm_path);
             anyhow::ensure!(pwm.exists(), "pwm_path does not exist: {}", fan.pwm_path);
 
-            match (&fan.sensor_path, &fan.sensor_command) {
-                (Some(p), None) => {
-                    let sensor = Path::new(p);
-                    anyhow::ensure!(
-                        sensor.exists(),
-                        "fan '{}': sensor_path does not exist: {}",
-                        fan.name,
-                        p
-                    );
-                }
-                (None, Some(cmd)) => {
-                    anyhow::ensure!(
-                        !cmd.is_empty(),
-                        "fan '{}': sensor_command must not be empty",
-                        fan.name
-                    );
-                }
-                (Some(_), Some(_)) => {
-                    anyhow::bail!(
-                        "fan '{}': specify either sensor_path or sensor_command, not both",
-                        fan.name
-                    );
-                }
-                (None, None) => {
-                    anyhow::bail!(
-                        "fan '{}': must specify sensor_path or sensor_command",
-                        fan.name
-                    );
+            let has_legacy = fan.sensor_path.is_some() || fan.sensor_command.is_some();
+            let has_multi = fan.sensors.as_ref().is_some_and(|s| !s.is_empty());
+
+            anyhow::ensure!(
+                has_legacy || has_multi,
+                "fan '{}': must specify sensor_path, sensor_command, or [[fan.sensor]]",
+                fan.name
+            );
+            anyhow::ensure!(
+                !(has_legacy && has_multi),
+                "fan '{}': use either sensor_path/sensor_command or [[fan.sensor]], not both",
+                fan.name
+            );
+
+            if let Some(ref path) = fan.sensor_path {
+                anyhow::ensure!(
+                    Path::new(path).exists(),
+                    "fan '{}': sensor_path does not exist: {}",
+                    fan.name,
+                    path
+                );
+            }
+            if let Some(ref cmd) = fan.sensor_command {
+                anyhow::ensure!(
+                    !cmd.is_empty(),
+                    "fan '{}': sensor_command must not be empty",
+                    fan.name
+                );
+            }
+            anyhow::ensure!(
+                fan.sensor_path.is_none() || fan.sensor_command.is_none(),
+                "fan '{}': specify either sensor_path or sensor_command, not both",
+                fan.name
+            );
+
+            if let Some(ref sources) = fan.sensors {
+                anyhow::ensure!(
+                    sources.len() >= 2,
+                    "fan '{}': [[fan.sensor]] needs at least 2 entries (use sensor_path/sensor_command for single sensor)",
+                    fan.name
+                );
+                for (j, src) in sources.iter().enumerate() {
+                    match (&src.path, &src.command) {
+                        (Some(p), None) => {
+                            anyhow::ensure!(
+                                Path::new(p).exists(),
+                                "fan '{}': sensor[{}] path does not exist: {}",
+                                fan.name,
+                                j,
+                                p
+                            );
+                        }
+                        (None, Some(cmd)) => {
+                            anyhow::ensure!(
+                                !cmd.is_empty(),
+                                "fan '{}': sensor[{}] command must not be empty",
+                                fan.name,
+                                j
+                            );
+                        }
+                        _ => {
+                            anyhow::bail!(
+                                "fan '{}': sensor[{}] must have exactly one of path or command",
+                                fan.name,
+                                j
+                            );
+                        }
+                    }
                 }
             }
 

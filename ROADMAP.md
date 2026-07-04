@@ -33,12 +33,12 @@
 
 ## Phase 5 - TUI (Terminal UI)
 
-- [ ] Interactive terminal dashboard with `ratatui`
-- [ ] Real-time temperature and fan speed graphs
-- [ ] Live view of active curve per fan
-- [ ] Manual fan speed override from the UI
-- [ ] Keyboard shortcuts for switching profiles
-- [ ] Color-coded temperature thresholds (normal, warning, critical)
+- [x] Interactive terminal dashboard with `ratatui`
+- [x] Real-time temperature and fan speed graphs
+- [x] Live view of active curve per fan
+- [x] Manual fan speed override from the UI
+- [x] Keyboard shortcuts (select fan, manual/auto, adjust speed, reload config)
+- [x] Color-coded temperature thresholds (green <50, yellow 50-70, red >70)
 
 ## Phase 6 - Polish
 

@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod fan;
 mod sensor;
+mod tui;
 
 use std::fs;
 use std::path::Path;
@@ -26,6 +27,7 @@ fn main() -> Result<()> {
             control::run_loop(&config)?;
         }
         Command::Daemon { config } => cmd_daemon(&config)?,
+        Command::Tui { config } => tui::run(&config)?,
     }
 
     Ok(())

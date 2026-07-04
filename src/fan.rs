@@ -75,15 +75,73 @@ pub fn discover_fans() -> Result<Vec<FanInfo>> {
 }
 
 /// Set a fan to manual mode and write a PWM value (0-255).
+///
+/// Some chips (e.g. IT8628E on certain headers) reject manual mode —
+/// writing pwm_enable=1 silently reverts to 0 (off), stopping the fan.
+/// This function detects that and returns an error instead of leaving the fan off.
 pub fn set_pwm(pwm_path: &Path, value: u32) -> Result<()> {
     let enable_path = pwm_enable_path(pwm_path);
-    // Set manual mode (1) first
-    fs::write(&enable_path, "1")
-        .with_context(|| format!("failed to set manual mode: {}", enable_path.display()))?;
+
+    // Read current mode before changing
+    let current_mode = fs::read_to_string(&enable_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    // Only switch to manual if not already in manual mode
+    if current_mode != Some(1) {
+        fs::write(&enable_path, "1")
+            .with_context(|| format!("failed to set manual mode: {}", enable_path.display()))?;
+
+        // Verify the chip accepted manual mode
+        let readback = fs::read_to_string(&enable_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+
+        if readback != Some(1) {
+            // Restore auto mode so the fan doesn't stay off
+            let _ = fs::write(&enable_path, "2");
+            anyhow::bail!(
+                "{}: chip rejected manual mode (pwm_enable reverted to {}), restored auto mode",
+                pwm_path.display(),
+                readback.map(|v| v.to_string()).unwrap_or("?".into())
+            );
+        }
+    }
+
     let clamped = value.min(255);
     fs::write(pwm_path, clamped.to_string())
         .with_context(|| format!("failed to write PWM {clamped}: {}", pwm_path.display()))?;
     Ok(())
+}
+
+/// Probe whether a fan supports manual PWM control.
+/// Returns true if pwm_enable=1 is accepted by the hardware.
+/// Restores the original mode after probing.
+pub fn supports_manual_mode(pwm_path: &Path) -> bool {
+    let enable_path = pwm_enable_path(pwm_path);
+
+    let original = fs::read_to_string(&enable_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    if original == Some(1) {
+        return true;
+    }
+
+    if fs::write(&enable_path, "1").is_err() {
+        return false;
+    }
+
+    let readback = fs::read_to_string(&enable_path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+
+    // Restore original mode
+    if let Some(orig) = original {
+        let _ = fs::write(&enable_path, orig.to_string());
+    }
+
+    readback == Some(1)
 }
 
 /// Restore a fan to automatic (BIOS) mode.

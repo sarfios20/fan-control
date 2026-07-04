@@ -27,4 +27,10 @@ pub enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Interactive terminal dashboard
+    Tui {
+        /// Path to TOML configuration file
+        #[arg(short, long)]
+        config: PathBuf,
+    },
 }

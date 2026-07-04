@@ -33,6 +33,22 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         cfg.general.hysteresis_c
     );
 
+    // Probe which fans support manual PWM control
+    let controllable: HashMap<String, bool> = cfg
+        .fans
+        .iter()
+        .map(|f| {
+            let ok = fan::supports_manual_mode(Path::new(&f.pwm_path));
+            if !ok {
+                warn!(
+                    "[{}] does not support manual PWM control, leaving in BIOS mode",
+                    f.name
+                );
+            }
+            (f.pwm_path.clone(), ok)
+        })
+        .collect();
+
     let mut current_cfg = cfg;
     // Track the last temperature that caused a PWM change, per fan name
     let mut last_applied_temp: HashMap<String, f64> = HashMap::new();
@@ -52,34 +68,15 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         }
 
         let hysteresis = current_cfg.general.hysteresis_c;
-        // Cache command results to avoid running the same command multiple times per tick
-        let mut cmd_cache: HashMap<String, Result<f64>> = HashMap::new();
+        let mut cmd_cache = HashMap::new();
 
         for fc in &current_cfg.fans {
-            let pwm_path = Path::new(&fc.pwm_path);
+            if !controllable.get(&fc.pwm_path).copied().unwrap_or(false) {
+                continue;
+            }
 
-            let temp_result = if let Some(ref path) = fc.sensor_path {
-                sensor::read_temperature(Path::new(path))
-            } else if let Some(ref cmd) = fc.sensor_command {
-                if let Some(cached) = cmd_cache.get(cmd) {
-                    match cached {
-                        Ok(t) => Ok(*t),
-                        Err(e) => Err(anyhow::anyhow!("{e}")),
-                    }
-                } else {
-                    let result = sensor::read_temperature_command(cmd);
-                    cmd_cache.insert(
-                        cmd.clone(),
-                        result
-                            .as_ref()
-                            .map(|t| *t)
-                            .map_err(|e| anyhow::anyhow!("{e}")),
-                    );
-                    result
-                }
-            } else {
-                unreachable!("config validation ensures sensor_path or sensor_command is set")
-            };
+            let pwm_path = Path::new(&fc.pwm_path);
+            let temp_result = sensor::read_fan_temperature(fc, &mut cmd_cache);
 
             match temp_result {
                 Ok(temp_c) => {
@@ -120,7 +117,9 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
     }
 
     for p in &pwm_paths {
-        if let Err(e) = fan::restore_auto(Path::new(p)) {
+        if controllable.get(p).copied().unwrap_or(false)
+            && let Err(e) = fan::restore_auto(Path::new(p))
+        {
             error!("Failed to restore {p}: {e}");
         }
     }

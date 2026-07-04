@@ -1,7 +1,11 @@
-use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+
+use anyhow::{Context, Result};
+
+use crate::config::{Aggregation, FanConfig};
 
 /// Read a temperature value from a sysfs hwmon sensor file.
 /// The sysfs value is in millidegrees Celsius; this returns degrees Celsius.
@@ -37,6 +41,61 @@ pub fn read_temperature_command(command: &str) -> Result<f64> {
         .with_context(|| format!("failed to parse sensor command output: {:?}", stdout.trim()))?;
 
     Ok(temp)
+}
+
+/// Read the temperature for a fan config, handling single sensor, single command,
+/// or multiple sensors with aggregation. Uses cmd_cache to avoid duplicate command executions.
+pub fn read_fan_temperature(
+    fc: &FanConfig,
+    cmd_cache: &mut HashMap<String, std::result::Result<f64, String>>,
+) -> Result<f64> {
+    if let Some(ref sources) = fc.sensors {
+        // Multi-sensor mode
+        let mut temps = Vec::with_capacity(sources.len());
+        for src in sources {
+            let t = if let Some(ref path) = src.path {
+                read_temperature(Path::new(path))?
+            } else if let Some(ref cmd) = src.command {
+                read_cached_command(cmd, cmd_cache)?
+            } else {
+                unreachable!()
+            };
+            temps.push(t);
+        }
+        Ok(aggregate(&temps, fc.aggregation))
+    } else if let Some(ref path) = fc.sensor_path {
+        read_temperature(Path::new(path))
+    } else if let Some(ref cmd) = fc.sensor_command {
+        read_cached_command(cmd, cmd_cache)
+    } else {
+        unreachable!("config validation ensures a sensor source is set")
+    }
+}
+
+fn read_cached_command(
+    cmd: &str,
+    cache: &mut HashMap<String, std::result::Result<f64, String>>,
+) -> Result<f64> {
+    if let Some(cached) = cache.get(cmd) {
+        return match cached {
+            Ok(t) => Ok(*t),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+    }
+    let result = read_temperature_command(cmd);
+    cache.insert(
+        cmd.to_string(),
+        result.as_ref().copied().map_err(|e| e.to_string()),
+    );
+    result
+}
+
+fn aggregate(temps: &[f64], mode: Aggregation) -> f64 {
+    match mode {
+        Aggregation::Max => temps.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        Aggregation::Min => temps.iter().copied().fold(f64::INFINITY, f64::min),
+        Aggregation::Avg => temps.iter().sum::<f64>() / temps.len() as f64,
+    }
 }
 
 /// Discover all hwmon devices and their temperature inputs.
