@@ -2,6 +2,14 @@
 Description=Fan control daemon
 After=lm_sensors.service
 
+# When fans are driven by the ESP32 over serial, the daemon is useless until
+# the USB bridge has enumerated: it would log a failed connection and then sit
+# there with the fans stuck at whatever duty they already had. Tie the unit to
+# the device so it starts once the port exists, stops if it is unplugged, and
+# comes back when it returns.
+BindsTo=dev-ttyUSB0.device
+After=dev-ttyUSB0.device
+
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/fan-control run -c /etc/fan-control/config.toml
@@ -10,3 +18,4 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
+WantedBy=dev-ttyUSB0.device
