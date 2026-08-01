@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod control;
+mod esp32;
 mod fan;
 mod sensor;
 mod tui;
