@@ -11,27 +11,34 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
 use crate::config::{self, Config, FanTarget};
+use crate::esp32::Esp32;
 use crate::fan;
 use crate::sensor;
 
 pub fn run_loop(config_path: &Path) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let interval = Duration::from_secs(cfg.general.interval_secs);
-    let esp32_port = cfg.general.esp32_port.as_deref().unwrap_or("/dev/ttyUSB0");
-    let pwm_paths: Vec<String> = cfg
+    let has_esp32_fans = cfg
         .fans
         .iter()
-        .filter_map(|f| match f.target() {
-            FanTarget::Sysfs(path) => Some(path.to_owned()),
-            FanTarget::Esp32(channel) => {
-                warn!(
-                    "[{}] ESP32 channel {channel:?} on {esp32_port} is not yet supported by the daemon; skipping",
-                    f.name,
-                );
+        .any(|fan| matches!(fan.target(), FanTarget::Esp32(_)));
+    let mut esp32 = if has_esp32_fans {
+        match Esp32::open(cfg.general.esp32_port.as_deref()) {
+            Ok(mut connection) => {
+                match connection.get_all() {
+                    Ok(duties) => debug!("ESP32 connected; current fan duties: {duties:?}"),
+                    Err(e) => warn!("ESP32 connected, but initial duty readback failed: {e}"),
+                }
+                Some(connection)
+            }
+            Err(e) => {
+                error!("Failed to open ESP32 connection: {e}");
                 None
             }
-        })
-        .collect();
+        }
+    } else {
+        None
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -51,18 +58,18 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
     let controllable: HashMap<String, bool> = cfg
         .fans
         .iter()
-        .filter_map(|f| {
-            let FanTarget::Sysfs(path) = f.target() else {
-                return None;
+        .map(|f| {
+            let ok = match f.target() {
+                FanTarget::Sysfs(path) => fan::supports_manual_mode(Path::new(path)),
+                FanTarget::Esp32(_) => esp32.is_some(),
             };
-            let ok = fan::supports_manual_mode(Path::new(path));
-            if !ok {
+            if !ok && matches!(f.target(), FanTarget::Sysfs(_)) {
                 warn!(
                     "[{}] does not support manual PWM control, leaving in BIOS mode",
                     f.name
                 );
             }
-            Some((path.to_owned(), ok))
+            (f.name.clone(), ok)
         })
         .collect();
 
@@ -74,19 +81,6 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         if reload.swap(false, Ordering::Relaxed) {
             match Config::load(config_path) {
                 Ok(new_cfg) => {
-                    let esp32_port = new_cfg
-                        .general
-                        .esp32_port
-                        .as_deref()
-                        .unwrap_or("/dev/ttyUSB0");
-                    for fan in &new_cfg.fans {
-                        if let FanTarget::Esp32(channel) = fan.target() {
-                            warn!(
-                                "[{}] ESP32 channel {channel:?} on {esp32_port} is not yet supported by the daemon; skipping",
-                                fan.name
-                            );
-                        }
-                    }
                     info!("Configuration reloaded");
                     current_cfg = new_cfg;
                     last_applied_temp.clear();
@@ -101,14 +95,10 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         let mut cmd_cache = HashMap::new();
 
         for fc in &current_cfg.fans {
-            let FanTarget::Sysfs(path) = fc.target() else {
-                continue;
-            };
-            if !controllable.get(path).copied().unwrap_or(false) {
+            if !controllable.get(&fc.name).copied().unwrap_or(false) {
                 continue;
             }
 
-            let pwm_path = Path::new(path);
             let temp_result = sensor::read_fan_temperature(fc, &mut cmd_cache);
 
             match temp_result {
@@ -127,7 +117,14 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
                     let speed_pct = config::interpolate_curve(&fc.curve, temp_c);
                     let pwm_val = fan::pct_to_pwm(speed_pct);
 
-                    if let Err(e) = fan::set_pwm(pwm_path, pwm_val) {
+                    let write_result = match fc.target() {
+                        FanTarget::Sysfs(path) => fan::set_pwm(Path::new(path), pwm_val),
+                        FanTarget::Esp32(channel) => match esp32.as_mut() {
+                            Some(connection) => connection.set_pct(channel, speed_pct).map(|_| ()),
+                            None => continue,
+                        },
+                    };
+                    if let Err(e) = write_result {
                         error!("[{}] failed to set PWM: {e}", fc.name);
                         continue;
                     }
@@ -141,7 +138,16 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
                 Err(e) => {
                     error!("[{}] failed to read sensor: {e}", fc.name);
                     warn!("[{}] FAILSAFE: setting fan to 100%", fc.name);
-                    let _ = fan::set_pwm(pwm_path, 255);
+                    match fc.target() {
+                        FanTarget::Sysfs(path) => {
+                            let _ = fan::set_pwm(Path::new(path), 255);
+                        }
+                        FanTarget::Esp32(channel) => {
+                            if let Some(connection) = esp32.as_mut() {
+                                let _ = connection.set_pct(channel, 100);
+                            }
+                        }
+                    }
                     last_applied_temp.remove(&fc.name);
                 }
             }
@@ -149,14 +155,32 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         thread::sleep(interval);
     }
 
-    for p in &pwm_paths {
-        if controllable.get(p).copied().unwrap_or(false)
-            && let Err(e) = fan::restore_auto(Path::new(p))
-        {
-            error!("Failed to restore {p}: {e}");
+    for fc in &current_cfg.fans {
+        match fc.target() {
+            FanTarget::Sysfs(path) => {
+                if controllable.get(&fc.name).copied().unwrap_or(false)
+                    && let Err(e) = fan::restore_auto(Path::new(path))
+                {
+                    error!("Failed to restore {path}: {e}");
+                }
+            }
+            FanTarget::Esp32(channel) => {
+                if let Some(connection) = esp32.as_mut() {
+                    match connection.set_pct(channel, 100) {
+                        Ok(_) => info!(
+                            "[{}] ESP32 channel {channel:?}: set fan to 100% for clean shutdown",
+                            fc.name
+                        ),
+                        Err(e) => error!(
+                            "[{}] failed to set ESP32 channel {channel:?} to 100% on shutdown: {e}",
+                            fc.name
+                        ),
+                    }
+                }
+            }
         }
     }
-    info!("All fans restored to auto mode.");
+    info!("Fan shutdown restoration complete.");
 
     Ok(())
 }
