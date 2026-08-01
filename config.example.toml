@@ -2,6 +2,8 @@
 interval_secs = 3
 log_level = "info"
 hysteresis_c = 2.0
+# Serial device used by ESP32-backed fans (defaults to /dev/ttyUSB0).
+# esp32_port = "/dev/ttyUSB0"
 
 # CPU cooler fan (CPU_FAN header) — driven by CPU temperature
 [[fan]]
@@ -43,3 +45,16 @@ command = "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader"
 50 = 45
 60 = 65
 70 = 100
+
+# ESP32 example — ESP32 fan control is not yet wired into the daemon loop.
+# [[fan]]
+# name = "esp32-cpu"
+# esp32_fan = "cpu"
+# sensor_path = "/sys/class/hwmon/hwmon4/temp1_input"
+# [fan.curve]
+# 30 = 20
+# 40 = 30
+# 50 = 45
+# 60 = 65
+# 70 = 85
+# 80 = 100

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -17,6 +17,7 @@ pub struct General {
     pub log_level: String,
     #[serde(default = "default_hysteresis")]
     pub hysteresis_c: f64,
+    pub esp32_port: Option<String>,
 }
 
 fn default_hysteresis() -> f64 {
@@ -33,7 +34,8 @@ pub struct CurvePoint {
 #[derive(Debug, Deserialize)]
 pub struct FanConfig {
     pub name: String,
-    pub pwm_path: String,
+    pub pwm_path: Option<String>,
+    pub esp32_fan: Option<String>,
     pub sensor_path: Option<String>,
     pub sensor_command: Option<String>,
     #[serde(rename = "sensor")]
@@ -42,6 +44,25 @@ pub struct FanConfig {
     pub aggregation: Aggregation,
     #[serde(deserialize_with = "deserialize_curve")]
     pub curve: Vec<CurvePoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanTarget<'a> {
+    Sysfs(&'a str),
+    Esp32(&'a str),
+}
+
+impl FanConfig {
+    /// Return the configured output target.
+    ///
+    /// `Config::load` validates that exactly one target is present.
+    pub fn target(&self) -> FanTarget<'_> {
+        match (&self.pwm_path, &self.esp32_fan) {
+            (Some(path), None) => FanTarget::Sysfs(path),
+            (None, Some(channel)) => FanTarget::Esp32(channel),
+            _ => unreachable!("fan target must be validated before use"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,11 +119,43 @@ impl Config {
             "at least one [[fan]] must be defined"
         );
 
+        let mut esp32_channels = HashSet::new();
+
         for fan in &self.fans {
             anyhow::ensure!(!fan.name.is_empty(), "fan name must not be empty");
 
-            let pwm = Path::new(&fan.pwm_path);
-            anyhow::ensure!(pwm.exists(), "pwm_path does not exist: {}", fan.pwm_path);
+            match (&fan.pwm_path, &fan.esp32_fan) {
+                (None, None) => anyhow::bail!(
+                    "fan '{}': must specify exactly one of pwm_path or esp32_fan",
+                    fan.name
+                ),
+                (Some(_), Some(_)) => anyhow::bail!(
+                    "fan '{}': pwm_path and esp32_fan cannot both be set",
+                    fan.name
+                ),
+                (Some(path), None) => {
+                    anyhow::ensure!(
+                        Path::new(path).exists(),
+                        "fan '{}': pwm_path does not exist: {}",
+                        fan.name,
+                        path
+                    );
+                }
+                (None, Some(channel)) => {
+                    anyhow::ensure!(
+                        matches!(channel.as_str(), "case" | "cpu" | "gpu"),
+                        "fan '{}': invalid esp32_fan {:?}; valid names are: case, cpu, gpu",
+                        fan.name,
+                        channel
+                    );
+                    anyhow::ensure!(
+                        esp32_channels.insert(channel.as_str()),
+                        "fan '{}': ESP32 channel {:?} is already targeted by another fan",
+                        fan.name,
+                        channel
+                    );
+                }
+            }
 
             let has_legacy = fan.sensor_path.is_some() || fan.sensor_command.is_some();
             let has_multi = fan.sensors.as_ref().is_some_and(|s| !s.is_empty());
@@ -230,6 +283,40 @@ pub fn interpolate_curve(curve: &[CurvePoint], temp_c: f64) -> u32 {
 mod tests {
     use super::*;
 
+    fn config_with_fans(fans: Vec<FanConfig>) -> Config {
+        Config {
+            general: General {
+                interval_secs: 1,
+                log_level: "info".to_owned(),
+                hysteresis_c: 2.0,
+                esp32_port: None,
+            },
+            fans,
+        }
+    }
+
+    fn esp32_fan(name: &str, channel: Option<&str>) -> FanConfig {
+        FanConfig {
+            name: name.to_owned(),
+            pwm_path: None,
+            esp32_fan: channel.map(str::to_owned),
+            sensor_path: None,
+            sensor_command: Some("sensor-command".to_owned()),
+            sensors: None,
+            aggregation: Aggregation::Max,
+            curve: vec![
+                CurvePoint {
+                    temp_c: 30,
+                    speed_pct: 20,
+                },
+                CurvePoint {
+                    temp_c: 70,
+                    speed_pct: 100,
+                },
+            ],
+        }
+    }
+
     fn test_curve() -> Vec<CurvePoint> {
         vec![
             CurvePoint {
@@ -281,5 +368,65 @@ mod tests {
     #[test]
     fn empty_curve() {
         assert_eq!(interpolate_curve(&[], 50.0), 0);
+    }
+
+    #[test]
+    fn rejects_fan_without_output_target() {
+        let config = config_with_fans(vec![esp32_fan("cpu-fan", None)]);
+
+        let error = config.validate().err().map(|error| error.to_string());
+
+        assert_eq!(
+            error.as_deref(),
+            Some("fan 'cpu-fan': must specify exactly one of pwm_path or esp32_fan")
+        );
+    }
+
+    #[test]
+    fn rejects_fan_with_both_output_targets() {
+        let mut fan = esp32_fan("cpu-fan", Some("cpu"));
+        fan.pwm_path = Some("/sys/class/hwmon/hwmon0/pwm1".to_owned());
+        let config = config_with_fans(vec![fan]);
+
+        let error = config.validate().err().map(|error| error.to_string());
+
+        assert_eq!(
+            error.as_deref(),
+            Some("fan 'cpu-fan': pwm_path and esp32_fan cannot both be set")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_esp32_channel() {
+        let config = config_with_fans(vec![esp32_fan("aux-fan", Some("aux"))]);
+
+        let error = config.validate().err().map(|error| error.to_string());
+
+        assert_eq!(
+            error.as_deref(),
+            Some("fan 'aux-fan': invalid esp32_fan \"aux\"; valid names are: case, cpu, gpu")
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_esp32_channel() {
+        let config = config_with_fans(vec![
+            esp32_fan("cpu-fan-1", Some("cpu")),
+            esp32_fan("cpu-fan-2", Some("cpu")),
+        ]);
+
+        let error = config.validate().err().map(|error| error.to_string());
+
+        assert_eq!(
+            error.as_deref(),
+            Some("fan 'cpu-fan-2': ESP32 channel \"cpu\" is already targeted by another fan")
+        );
+    }
+
+    #[test]
+    fn returns_esp32_target() {
+        let fan = esp32_fan("cpu-fan", Some("cpu"));
+
+        assert_eq!(fan.target(), FanTarget::Esp32("cpu"));
     }
 }

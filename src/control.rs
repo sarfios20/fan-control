@@ -10,14 +10,28 @@ use log::{debug, error, info, warn};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::flag;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, FanTarget};
 use crate::fan;
 use crate::sensor;
 
 pub fn run_loop(config_path: &Path) -> Result<()> {
     let cfg = Config::load(config_path)?;
     let interval = Duration::from_secs(cfg.general.interval_secs);
-    let pwm_paths: Vec<String> = cfg.fans.iter().map(|f| f.pwm_path.clone()).collect();
+    let esp32_port = cfg.general.esp32_port.as_deref().unwrap_or("/dev/ttyUSB0");
+    let pwm_paths: Vec<String> = cfg
+        .fans
+        .iter()
+        .filter_map(|f| match f.target() {
+            FanTarget::Sysfs(path) => Some(path.to_owned()),
+            FanTarget::Esp32(channel) => {
+                warn!(
+                    "[{}] ESP32 channel {channel:?} on {esp32_port} is not yet supported by the daemon; skipping",
+                    f.name,
+                );
+                None
+            }
+        })
+        .collect();
 
     let stop = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
@@ -37,15 +51,18 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
     let controllable: HashMap<String, bool> = cfg
         .fans
         .iter()
-        .map(|f| {
-            let ok = fan::supports_manual_mode(Path::new(&f.pwm_path));
+        .filter_map(|f| {
+            let FanTarget::Sysfs(path) = f.target() else {
+                return None;
+            };
+            let ok = fan::supports_manual_mode(Path::new(path));
             if !ok {
                 warn!(
                     "[{}] does not support manual PWM control, leaving in BIOS mode",
                     f.name
                 );
             }
-            (f.pwm_path.clone(), ok)
+            Some((path.to_owned(), ok))
         })
         .collect();
 
@@ -57,6 +74,19 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         if reload.swap(false, Ordering::Relaxed) {
             match Config::load(config_path) {
                 Ok(new_cfg) => {
+                    let esp32_port = new_cfg
+                        .general
+                        .esp32_port
+                        .as_deref()
+                        .unwrap_or("/dev/ttyUSB0");
+                    for fan in &new_cfg.fans {
+                        if let FanTarget::Esp32(channel) = fan.target() {
+                            warn!(
+                                "[{}] ESP32 channel {channel:?} on {esp32_port} is not yet supported by the daemon; skipping",
+                                fan.name
+                            );
+                        }
+                    }
                     info!("Configuration reloaded");
                     current_cfg = new_cfg;
                     last_applied_temp.clear();
@@ -71,11 +101,14 @@ pub fn run_loop(config_path: &Path) -> Result<()> {
         let mut cmd_cache = HashMap::new();
 
         for fc in &current_cfg.fans {
-            if !controllable.get(&fc.pwm_path).copied().unwrap_or(false) {
+            let FanTarget::Sysfs(path) = fc.target() else {
+                continue;
+            };
+            if !controllable.get(path).copied().unwrap_or(false) {
                 continue;
             }
 
-            let pwm_path = Path::new(&fc.pwm_path);
+            let pwm_path = Path::new(path);
             let temp_result = sensor::read_fan_temperature(fc, &mut cmd_cache);
 
             match temp_result {

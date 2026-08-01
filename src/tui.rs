@@ -8,10 +8,11 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use log::warn;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, FanTarget};
 use crate::fan;
 use crate::sensor;
 
@@ -39,11 +40,18 @@ struct App {
 
 impl App {
     fn new(config: Config, config_path: &Path) -> Self {
+        let has_esp32_fans = config
+            .fans
+            .iter()
+            .any(|fan| matches!(fan.target(), FanTarget::Esp32(_)));
         let fans: Vec<FanState> = config
             .fans
             .iter()
             .map(|fc| {
-                let controllable = fan::supports_manual_mode(Path::new(&fc.pwm_path));
+                let controllable = match fc.target() {
+                    FanTarget::Sysfs(path) => fan::supports_manual_mode(Path::new(path)),
+                    FanTarget::Esp32(_) => false,
+                };
                 FanState {
                     name: fc.name.clone(),
                     temp_c: None,
@@ -63,7 +71,11 @@ impl App {
             selected: 0,
             temp_history,
             last_applied_temp: HashMap::new(),
-            status: "Running".into(),
+            status: if has_esp32_fans {
+                "Running; ESP32 fans are not yet supported and will be skipped".into()
+            } else {
+                "Running".into()
+            },
         }
     }
 
@@ -72,6 +84,9 @@ impl App {
         let mut cmd_cache = HashMap::new();
 
         for (i, fc) in self.config.fans.iter().enumerate() {
+            let FanTarget::Sysfs(pwm_path) = fc.target() else {
+                continue;
+            };
             let fan = &mut self.fans[i];
             let temp_result = sensor::read_fan_temperature(fc, &mut cmd_cache);
 
@@ -88,14 +103,14 @@ impl App {
 
                     if !fan.controllable {
                         // Fan doesn't support manual PWM — read-only
-                        fan.speed_pct = fan::read_pwm(Path::new(&fc.pwm_path))
+                        fan.speed_pct = fan::read_pwm(Path::new(pwm_path))
                             .map(|v| (v as f64 * 100.0 / 255.0).round() as u32)
                             .unwrap_or(0);
-                        fan.pwm_val = fan::read_pwm(Path::new(&fc.pwm_path)).unwrap_or(0);
+                        fan.pwm_val = fan::read_pwm(Path::new(pwm_path)).unwrap_or(0);
                     } else if let Some(override_pct) = fan.manual_override {
                         fan.speed_pct = override_pct;
                         fan.pwm_val = fan::pct_to_pwm(override_pct);
-                        if let Err(e) = fan::set_pwm(Path::new(&fc.pwm_path), fan.pwm_val) {
+                        if let Err(e) = fan::set_pwm(Path::new(pwm_path), fan.pwm_val) {
                             self.status = format!("[{}] manual PWM error: {e}", fc.name);
                             fan.manual_override = None;
                         }
@@ -114,7 +129,7 @@ impl App {
                         fan.pwm_val = fan::pct_to_pwm(speed_pct);
 
                         if should_update {
-                            let _ = fan::set_pwm(Path::new(&fc.pwm_path), fan.pwm_val);
+                            let _ = fan::set_pwm(Path::new(pwm_path), fan.pwm_val);
                             self.last_applied_temp.insert(fc.name.clone(), temp_c);
                         }
                     }
@@ -125,7 +140,7 @@ impl App {
                     if fan.controllable {
                         fan.speed_pct = 100;
                         fan.pwm_val = 255;
-                        if let Err(e2) = fan::set_pwm(Path::new(&fc.pwm_path), 255) {
+                        if let Err(e2) = fan::set_pwm(Path::new(pwm_path), 255) {
                             self.status = format!("[{}] PWM error: {e2}", fc.name);
                         }
                     }
@@ -134,7 +149,7 @@ impl App {
             }
 
             // Read RPM
-            if let Some(rpm_path) = fan_rpm_path(&fc.pwm_path) {
+            if let Some(rpm_path) = fan_rpm_path(pwm_path) {
                 fan.rpm = fan::read_fan_rpm(&rpm_path).ok();
             }
         }
@@ -145,7 +160,10 @@ impl App {
             let pwm_val = fan::pct_to_pwm(pct);
             self.fans[self.selected].speed_pct = pct;
             self.fans[self.selected].pwm_val = pwm_val;
-            let pwm_path = &self.config.fans[self.selected].pwm_path;
+            let FanTarget::Sysfs(pwm_path) = self.config.fans[self.selected].target() else {
+                self.status = "ESP32 fan control is not yet supported".into();
+                return;
+            };
             if let Err(e) = fan::set_pwm(Path::new(pwm_path), pwm_val) {
                 self.status = format!("PWM write error: {e}");
             }
@@ -166,7 +184,18 @@ impl App {
                     .iter()
                     .map(|fc| {
                         let manual_override = old_overrides.get(&fc.name).copied().flatten();
-                        let controllable = fan::supports_manual_mode(Path::new(&fc.pwm_path));
+                        let controllable = match fc.target() {
+                            FanTarget::Sysfs(path) => {
+                                fan::supports_manual_mode(Path::new(path))
+                            }
+                            FanTarget::Esp32(channel) => {
+                                warn!(
+                                    "[{}] ESP32 channel {channel:?} is not yet supported by the TUI; skipping",
+                                    fc.name
+                                );
+                                false
+                            }
+                        };
                         FanState {
                             name: fc.name.clone(),
                             temp_c: None,
@@ -184,7 +213,16 @@ impl App {
                 }
                 self.last_applied_temp.clear();
                 self.config = new_cfg;
-                self.status = "Config reloaded".into();
+                self.status = if self
+                    .config
+                    .fans
+                    .iter()
+                    .any(|fan| matches!(fan.target(), FanTarget::Esp32(_)))
+                {
+                    "Config reloaded; ESP32 fans will be skipped".into()
+                } else {
+                    "Config reloaded".into()
+                };
             }
             Err(e) => {
                 self.status = format!("Reload failed: {e}");
@@ -212,8 +250,19 @@ pub fn run(config_path: &Path) -> Result<()> {
     let controllable_paths: Vec<String> = config
         .fans
         .iter()
-        .filter(|f| fan::supports_manual_mode(Path::new(&f.pwm_path)))
-        .map(|f| f.pwm_path.clone())
+        .filter_map(|f| match f.target() {
+            FanTarget::Sysfs(path) if fan::supports_manual_mode(Path::new(path)) => {
+                Some(path.to_owned())
+            }
+            FanTarget::Sysfs(_) => None,
+            FanTarget::Esp32(channel) => {
+                warn!(
+                    "[{}] ESP32 channel {channel:?} is not yet supported by the TUI; skipping",
+                    f.name
+                );
+                None
+            }
+        })
         .collect();
 
     enable_raw_mode()?;
@@ -271,7 +320,10 @@ fn run_app(
                 KeyCode::Char('m') => {
                     if !app.fans.is_empty() {
                         let fan = &mut app.fans[app.selected];
-                        if !fan.controllable {
+                        if matches!(app.config.fans[app.selected].target(), FanTarget::Esp32(_)) {
+                            app.status =
+                                format!("{}: ESP32 control is not yet supported", fan.name);
+                        } else if !fan.controllable {
                             app.status = format!("{}: no manual control (BIOS only)", fan.name);
                         } else if fan.manual_override.is_none() {
                             fan.manual_override = Some(fan.speed_pct);

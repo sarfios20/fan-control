@@ -1,6 +1,8 @@
 mod cli;
 mod config;
 mod control;
+// The controller is configured now and will be wired into the control loop next.
+#[allow(dead_code)]
 mod esp32;
 mod fan;
 mod sensor;
