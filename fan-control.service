@@ -6,9 +6,11 @@ After=lm_sensors.service
 # the USB bridge has enumerated: it would log a failed connection and then sit
 # there with the fans stuck at whatever duty they already had. Tie the unit to
 # the device so it starts once the port exists, stops if it is unplugged, and
-# comes back when it returns.
-BindsTo=dev-ttyUSB0.device
-After=dev-ttyUSB0.device
+# comes back when it returns. The port is named by its physical USB path, not
+# ttyUSB0: a second CP2102 on the machine (same serial 0001, so by-id collides)
+# can take ttyUSB0 at boot and the daemon would drive the wrong board.
+BindsTo=dev-serial-by\x2dpath-pci\x2d0000:11:00.0\x2dusb\x2d0:1.3:1.0\x2dport0.device
+After=dev-serial-by\x2dpath-pci\x2d0000:11:00.0\x2dusb\x2d0:1.3:1.0\x2dport0.device
 
 [Service]
 Type=simple
@@ -18,4 +20,4 @@ RestartSec=5
 
 [Install]
 WantedBy=multi-user.target
-WantedBy=dev-ttyUSB0.device
+WantedBy=dev-serial-by\x2dpath-pci\x2d0000:11:00.0\x2dusb\x2d0:1.3:1.0\x2dport0.device
