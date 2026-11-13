@@ -5,11 +5,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use log::debug;
+use log::{debug, warn};
 
 const DEFAULT_PORT: &str = "/dev/ttyUSB0";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Times a command is sent before a corrupted reply becomes an error. The
+/// CP2102 link sometimes delivers a reply with its first byte replaced by a
+/// 64-byte run of 0xFF (seen ~6% of the time). The ESP32 has already applied
+/// the command by then, and every command is idempotent, so resending is safe.
+const CORRUPT_REPLY_ATTEMPTS: u32 = 3;
 
 pub struct Esp32 {
     fd: RawFd,
@@ -94,16 +99,31 @@ impl Esp32 {
         Ok(())
     }
 
+    /// Send `command` and return the payload after `OK:`. A reply that is not
+    /// valid UTF-8 is a link glitch, not an ESP32 answer, so the command is
+    /// resent up to `CORRUPT_REPLY_ATTEMPTS` times before failing.
     fn command(&mut self, command: &str) -> Result<String> {
-        if unsafe { libc::tcflush(self.fd, libc::TCIOFLUSH) } < 0 {
-            return Err(io::Error::last_os_error()).context("failed to flush serial port");
-        }
-
-        debug!("ESP32 command: {command}");
-        let mut bytes = command.as_bytes().to_vec();
-        bytes.push(b'\n');
-        self.write_with_timeout(&bytes)?;
-        let reply = self.read_line()?;
+        let mut attempt = 1;
+        let reply = loop {
+            let raw = self.exchange(command)?;
+            match String::from_utf8(raw) {
+                Ok(reply) => break reply,
+                Err(error) if attempt < CORRUPT_REPLY_ATTEMPTS => {
+                    warn!(
+                        "ESP32 reply to {command:?} is corrupted ({} bytes), resending",
+                        error.as_bytes().len()
+                    );
+                    attempt += 1;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "ESP32 reply to {command:?} is not valid ASCII/UTF-8 after {attempt} attempts"
+                        )
+                    });
+                }
+            }
+        };
 
         if let Some(message) = reply.strip_prefix("ERR:") {
             anyhow::bail!("{message}");
@@ -112,6 +132,19 @@ impl Esp32 {
             .strip_prefix("OK:")
             .map(str::to_owned)
             .with_context(|| format!("unexpected ESP32 reply: {reply:?}"))
+    }
+
+    /// Flush stale input, send one command line and return the raw reply line.
+    fn exchange(&mut self, command: &str) -> Result<Vec<u8>> {
+        if unsafe { libc::tcflush(self.fd, libc::TCIOFLUSH) } < 0 {
+            return Err(io::Error::last_os_error()).context("failed to flush serial port");
+        }
+
+        debug!("ESP32 command: {command}");
+        let mut bytes = command.as_bytes().to_vec();
+        bytes.push(b'\n');
+        self.write_with_timeout(&bytes)?;
+        self.read_line()
     }
 
     fn write_with_timeout(&self, mut bytes: &[u8]) -> Result<()> {
@@ -138,7 +171,7 @@ impl Esp32 {
         Ok(())
     }
 
-    fn read_line(&self) -> Result<String> {
+    fn read_line(&self) -> Result<Vec<u8>> {
         let deadline = Instant::now() + IO_TIMEOUT;
         let mut line = Vec::new();
         let mut buffer = [0_u8; 256];
@@ -152,7 +185,7 @@ impl Esp32 {
                     if line.last() == Some(&b'\r') {
                         line.pop();
                     }
-                    return String::from_utf8(line).context("ESP32 reply is not valid ASCII/UTF-8");
+                    return Ok(line);
                 }
             } else if count < 0 {
                 let error = io::Error::last_os_error();
@@ -183,4 +216,57 @@ fn validate_fan(fan: &str) -> Result<()> {
         "invalid ESP32 fan name: {fan:?}"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::FromRawFd;
+
+    /// Fails if a reply mangled the way the CP2102 link mangles it (first byte
+    /// lost, 64 bytes of 0xFF in front) makes `set_pct` error out instead of
+    /// resending the command.
+    #[test]
+    fn resends_command_after_corrupted_reply() {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(opened, 0, "openpty failed: {}", io::Error::last_os_error());
+        let mut termios = unsafe { std::mem::zeroed::<libc::termios>() };
+        unsafe {
+            libc::tcgetattr(slave, &mut termios);
+            libc::cfmakeraw(&mut termios);
+            libc::tcsetattr(slave, libc::TCSANOW, &termios);
+        }
+
+        let fake_esp32 = thread::spawn(move || {
+            let device = unsafe { File::from_raw_fd(master) };
+            let mut reader = BufReader::new(device.try_clone().unwrap());
+            let mut writer = device;
+            let mut received = Vec::new();
+            for reply in [
+                [&[0xFF_u8; 64][..], b"K:114\r\n"].concat(),
+                b"OK:114\r\n".to_vec(),
+            ] {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                received.push(line);
+                writer.write_all(&reply).unwrap();
+            }
+            received
+        });
+
+        let mut port = Esp32 { fd: slave };
+        assert_eq!(port.set_pct("cpu", 45).unwrap(), 114);
+        assert_eq!(fake_esp32.join().unwrap(), ["PCT:cpu:45\n", "PCT:cpu:45\n"]);
+    }
 }
