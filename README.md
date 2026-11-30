@@ -1,30 +1,56 @@
 # fan-control
 
-Command-line tool written in Rust to control your PC fans based on system sensor temperatures.
+Controls my PC's fans from Linux based on temperature. Written in Rust.
 
-## Features
+The motherboard (Gigabyte B650 Eagle AX, ITE IT8628E chip) ignores manual PWM
+from sysfs: its embedded controller takes the fans back within seconds. So the
+fans are driven by an ESP32 that generates the PWM signal, and this daemon tells
+it which speed to set over USB serial.
 
-- Temperature sensor reading (CPU, GPU, disks, etc.) via `lm-sensors` / sysfs.
-- Fan speed targets for sysfs PWM and an ESP32 serial controller.
-- TOML configuration file for defining custom profiles and curves.
-- Daemon mode that monitors temperatures and adjusts fans in real time.
-- Support for multiple fans with independent curves.
-- Logging with configurable levels for debugging and monitoring.
+## How it works
 
-## Requirements
+- Every few seconds the daemon reads each fan's temperature sensor, looks up
+  the speed on that fan's curve and sends it to the ESP32.
+- Hysteresis (2 °C by default) stops a fan from going up and down around a
+  curve point.
+- If a sensor read fails, that fan goes to 100%. On a clean shutdown every fan
+  goes to 100% too, because the ESP32 keeps the last speed it was given.
+- Fans can also be driven through sysfs PWM on boards where that works.
 
-- Linux with sysfs/hwmon support for temperature sensors and sysfs-backed fans
-- `lm-sensors` installed and configured (`sensors-detect`)
-- Write permissions on PWM control files (`/sys/class/hwmon/...`)
+## ESP32
 
-## Installation
+The firmware is in `firmware/esp32-fan/`. Three channels, `case`, `cpu` and
+`gpu`, on pins 18, 19 and 25, with 25 kHz PWM, the standard for 4-pin fans.
+
+Serial protocol at 115200 baud, one command per line:
+
+- `PCT:<fan>:<0-100>` sets the speed in percent
+- `PWM:<fan>:<0-255>` sets the duty cycle directly
+- `GET:<fan>` or `GET` reads the current duty
+
+Replies are `OK:<value>` or `ERR:<message>`.
+
+Two things that took a while to find:
+
+- The CP2102 USB bridge wires DTR to the ESP32's reset pin and RTS to GPIO0.
+  Opening the port with those lines active (`stty` does, and so does the
+  `serialport` crate by default) leaves the board in reset and silent. The
+  daemon clears both lines right after opening the port, and turns off `HUPCL`
+  so closing the port doesn't reset the board either.
+- About 6% of replies arrive corrupted, with 64 bytes of `0xFF` before the
+  answer, lost somewhere in the USB layer. The ESP32 still applies the speed,
+  so the daemon tries the command up to three times.
+
+## Install and usage
+
+### Installation
 
 ```bash
 cargo build --release
 sudo cp target/release/fan-control /usr/local/bin/
 ```
 
-## Usage
+### Usage
 
 ```bash
 # List detected sensors and fans
@@ -37,7 +63,7 @@ fan-control run --config /etc/fan-control/config.toml
 fan-control daemon --config /etc/fan-control/config.toml
 ```
 
-## Configuration
+### Configuration
 
 Example `config.toml`:
 
@@ -61,11 +87,11 @@ sensor_path = "/sys/class/hwmon/hwmon3/temp1_input"
 70 = 70
 85 = 100
 
-# An ESP32-backed fan
+# An ESP32-backed fan, with the temperature read from a command
 [[fan]]
-name = "case_fan"
-esp32_fan = "case"
-sensor_path = "/sys/class/hwmon/hwmon3/temp2_input"
+name = "gpu_fan"
+esp32_fan = "gpu"
+sensor_command = "nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader"
 
 [fan.curve]
 30 = 25
@@ -76,8 +102,25 @@ sensor_path = "/sys/class/hwmon/hwmon3/temp2_input"
 
 Each `[[fan]]` must set exactly one output target: `pwm_path` for a sysfs PWM
 device, or `esp32_fan` for an ESP32 channel. Valid ESP32 channel names are
-`case`, `cpu`, and `gpu`. The ESP32 control path is configurable now but is not
-yet driven by the daemon or TUI.
+`case`, `cpu`, and `gpu`. The daemon drives ESP32 fans; the TUI does not yet
+and skips them.
+
+Each fan reads its temperature from `sensor_path` (a sysfs file) or
+`sensor_command` (any command that prints a number, such as `nvidia-smi` or
+`sensors -u`). The `hwmonN` index can change between boots, so a command that
+names the chip is safer than a sysfs path.
+
+## systemd
+
+`fan-control.service` ties the service to the ESP32's physical USB path, so it
+starts when the board appears and stops if it is unplugged. Change that path
+for your machine.
+
+## ec-research
+
+Notes from trying to control the fans through the IT8628E registers directly.
+ON/OFF mode and reprogramming the automatic curve both work, but only give
+three speed levels. Manual PWM does not work.
 
 ## License
 
